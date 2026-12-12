@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Grapple Tag Multiplayer</title>
+<meta name="claude:search" content="A multiplayer VR tag game for the Meta Quest browser, inspired by Gorilla Tag. Swing your arms to push off the ground and walls, hold the trigger to fire a grappling hook, and tag other players who are in the game at the same time (A-Frame, WebXR).">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script>window.__errs = []; window.addEventListener('error', function (e) { window.__errs.push(e.message || ('failed to load ' + (e.target && e.target.src))); }, true);</script>
+<script src="https://cdn.jsdelivr.net/npm/aframe@1.5.0/dist/aframe.min.js"></script>
+<script>window.AFRAME || document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/aframe/1.4.2/aframe.min.js"><\/script>');</script>
+<style>
+  #info { position: fixed; top: 0; left: 0; right: 0; padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px; background: rgba(0,0,0,.6); color: #fff; font: 14px/1.4 system-ui, sans-serif; z-index: 5; pointer-events: none; }
+</style>
+<script>
+var BOXES = [[-10,6,-10,3,12,3],[10,6,-12,3,12,3],[-14,6,6,3,12,3],[14,6,8,3,12,3],[0,6,-18,3,12,3],[0,6,2,3,12,3],[0,9,-8,8,0.5,8],[6,1,0,4,2,4],[-6,1.5,-4,3,3,3],[0,8,-30.5,62,16,1],[0,8,30.5,62,16,1],[-30.5,8,0,1,16,62],[30.5,8,0,1,16,62],[-8,0.5,14,4,1,1.5],[-8,2.2,14.4,3.2,1.6,0.2]];
+function inBox(x, y, z) {
+  for (var j = -2; j <= 2; j++) if (y < 6.2 && Math.hypot(x - j * 10, z + 28) < 1.32) return true;
+  for (var i = 0; i < BOXES.length; i++) { var b = BOXES[i];
+    if (Math.abs(x - b[0]) < b[3] / 2 + 0.12 && Math.abs(y - b[1]) < b[4] / 2 + 0.12 && Math.abs(z - b[2]) < b[5] / 2 + 0.12) return true; }
+  return false;
+}
+function floorAt(x, z, y) {
+  var f = 0;
+  for (var i = 0; i < BOXES.length; i++) { var b = BOXES[i], top = b[1] + b[4] / 2;
+    if (Math.abs(x - b[0]) < b[3] / 2 && Math.abs(z - b[2]) < b[5] / 2 && top <= y + 0.5 && top > f) f = top; }
+  return f;
+}
+function collide(p, v) {
+  var r = 0.35, i, b, dx, dz, ox, oz;
+  for (i = 0; i < BOXES.length; i++) {
+    b = BOXES[i];
+    if (p.y >= b[1] + b[4] / 2 - 0.25 || p.y + 1.8 <= b[1] - b[4] / 2) continue;
+    dx = p.x - b[0]; dz = p.z - b[2];
+    ox = b[3] / 2 + r - Math.abs(dx); oz = b[5] / 2 + r - Math.abs(dz);
+    if (ox > 0 && oz > 0) {
+      if (ox < oz) { p.x += (dx < 0 ? -ox : ox); if (v.x * dx < 0) v.x = 0; }
+      else { p.z += (dz < 0 ? -oz : oz); if (v.z * dz < 0) v.z = 0; }
+    }
+  }
+  if (p.y < 6) for (i = -2; i <= 2; i++) {
+    dx = p.x - i * 10; dz = p.z + 28;
+    var d = Math.hypot(dx, dz), m = 1.55;
+    if (d < m && d > 0) {
+      p.x += dx / d * (m - d); p.z += dz / d * (m - d);
+      var vn = (v.x * dx + v.z * dz) / d;
+      if (vn < 0) { v.x -= vn * dx / d; v.z -= vn * dz / d; }
+    }
+  }
+}
+function hue(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return 'hsl(' + h + ',70%,80%)'; }
+
+AFRAME.registerComponent('game', {
+  init: function () { var self = this; this.el.addEventListener('loaded', function () { self.setup(); }); },
+  setup: function () {
+    var T = AFRAME.THREE, s = this.el, self = this;
+    this.T = T; this.rig = document.getElementById('rig').object3D; this.cam = s.camera;
+    this.hud = document.getElementById('hud'); this.v = new T.Vector3();
+    this.ray = new T.Raycaster(); this.ray.far = 45;
+    this.turnLevel = 3; try { var sv = parseInt(localStorage.getItem('gt_turn'), 10); if (sv >= 1 && sv <= 6) this.turnLevel = sv; } catch (e) {}
+    this.bright = 2; try { var sb = parseInt(localStorage.getItem('gt_bright'), 10); if (sb >= 1 && sb <= 5) this.bright = sb; } catch (e) {}
+    this.lights = []; var ls = s.querySelectorAll('a-light');
+    for (var li = 0; li < ls.length; li++) { var lc = ls[li].getAttribute('light'); this.lights.push({ e: ls[li], base: lc && lc.intensity ? lc.intensity : 0.5 }); }
+    this.stickX = 0; this.tv = 0; this.it = false; this.room = null; this.peerList = []; this.ghosts = {}; this.sendT = 0; this.tagT = 0; this.ruleT = 0; this.myPeer = null;
+    BOXES.forEach(function (b) {
+      var e = document.createElement('a-box'); e.setAttribute('class', 'surf');
+      e.setAttribute('position', b[0] + ' ' + b[1] + ' ' + b[2]);
+      e.setAttribute('width', b[3]); e.setAttribute('height', b[4]); e.setAttribute('depth', b[5]);
+      var wall = b[3] > 20 || b[5] > 20, tall = !wall && b[4] > 5;
+      e.setAttribute('material', 'color: ' + (wall ? '#ffffff' : tall ? '#90a4ae' : b[4] < 1 ? '#80deea' : '#eceff1') + '; roughness: ' + (tall ? 0.35 : 0.7) + '; metalness: ' + (tall ? 0.7 : 0.1) + (b[4] < 1 ? '; opacity: 0.6; transparent: true' : '')); s.appendChild(e); self.tex(e, wall ? 'wall' : tall ? 'metal' : 'plain', b);
+      if (tall) { var st = document.createElement('a-box'); st.setAttribute('position', b[0] + ' 0.3 ' + b[2]); st.setAttribute('width', b[3] + 0.06); st.setAttribute('height', 0.6); st.setAttribute('depth', b[5] + 0.06); st.setAttribute('color', '#fdd835'); s.appendChild(st); var led = document.createElement('a-box'); led.setAttribute('position', b[0] + ' 3 ' + (b[2] + b[5] / 2 + 0.03)); led.setAttribute('width', 0.2); led.setAttribute('height', 0.2); led.setAttribute('depth', 0.05); led.setAttribute('material', 'shader: flat; color: #00e676'); s.appendChild(led); }
+    });
+    this.props(); this.applyBright(); this.showTurn();
+    this.hands = ['lh', 'rh'].map(function (id) {
+      var el = document.getElementById(id), h = { el: el, prev: null, anchor: null, rope: document.getElementById(id + 'rope') }; self.foot(el);
+      el.addEventListener('triggerdown', function () { self.fire(h); });
+      el.addEventListener('triggerup', function () { if (h.anchor) self.v.multiplyScalar(1.12); h.anchor = null; h.rope.setAttribute('visible', false); });
+      el.addEventListener('thumbstickmoved', function (e) { if (id === 'rh') self.stickX = e.detail.x; });
+      el.addEventListener('gripdown', function () { h.reel = true; });
+      el.addEventListener('gripup', function () { h.reel = false; });
+      return h;
+    });
+    if (window.claude && window.claude.use) {
+      window.claude.use('room').then(function (r) {
+        if (!r) return;
+        self.room = r;
+        r.onPeers(function (c) { self.peerList = c.peers; var me = c.peers.filter(function (p) { return p.isMe; })[0]; if (me) self.myPeer = me.peer; }, function () {});
+        r.on('tag', function (m) { if (m.data && m.data.t && m.data.t === self.myPeer) self.it = true; }, function () {});
+      }).catch(function () {});
+    }
+  },
+  fire: function (h) {
+    var T = this.T, o = new T.Vector3(), d = new T.Vector3(0, 0, -1), q = new T.Quaternion();
+    h.el.object3D.getWorldPosition(o); h.el.object3D.getWorldQuaternion(q); d.applyQuaternion(q);
+    this.ray.set(o, d);
+    var objs = []; this.el.querySelectorAll('.surf, #ground').forEach(function (e) { objs.push(e.object3D); });
+    var hits = this.ray.intersectObjects(objs, true);
+    var bobjs = []; this.el.querySelectorAll('.btn').forEach(function (e) { bobjs.push(e.object3D); });
+    var bh = this.ray.intersectObjects(bobjs, true);
+    if (bh.length && bh[0].distance < 12 && (!hits.length || bh[0].distance < hits[0].distance)) { this.useButton(bh[0].object); return; }
+    if (hits.length) { h.anchor = hits[0].point.clone(); h.len = hits[0].distance; h.rope.setAttribute('visible', true); }
+  },
+  tick: function (time, dt) {
+    if (!this.T) return;
+    dt = Math.min(dt, 50) / 1000; if (!dt) return;
+    var T = this.T, p = this.rig.position, v = this.v, push = new T.Vector3(), contact = false, self = this;
+    var sx = Math.abs(this.stickX) > 0.15 ? Math.sign(this.stickX) * (Math.abs(this.stickX) - 0.15) / 0.85 : 0;
+    this.tv += (sx - this.tv) * Math.min(1, dt * 10);
+    if (Math.abs(this.tv) > 0.01) {
+      var hw = new T.Vector3(), hw2 = new T.Vector3(); this.cam.getWorldPosition(hw);
+      this.rig.rotation.y -= this.tv * this.turnLevel * 0.7 * dt;
+      this.cam.getWorldPosition(hw2);
+      p.x += hw.x - hw2.x; p.z += hw.z - hw2.z;
+    }
+    var Y = new T.Vector3(0, 1, 0), ry = this.rig.rotation.y;
+    this.hands.forEach(function (h) {
+      var loc = h.el.object3D.position, lp = loc.clone().applyAxisAngle(Y, ry), wx = p.x + lp.x, wy = p.y + lp.y, wz = p.z + lp.z;
+      var touching = wy < 0.12 || inBox(wx, wy, wz);
+      if (h.prev && touching) {
+        var hd = loc.clone().sub(h.prev).applyAxisAngle(Y, ry);
+        if (!h.was) { var hv = hd.clone().divideScalar(dt); if (hv.length() > 1.5) { hv.multiplyScalar(-0.9); if (hv.length() > 16) hv.setLength(16); v.add(hv); } }
+        push.sub(hd); contact = true;
+      }
+      h.was = touching;
+      h.prev = loc.clone();
+      if (h.anchor) {
+        var hp = new T.Vector3(wx, wy, wz), a = h.anchor.clone().sub(hp);
+        var dist = a.length(); if (h.reel) h.len = Math.max(2, h.len - 9 * dt);
+        if (dist > h.len && dist > 1.2) { var nn = a.clone().normalize(); p.addScaledVector(nn, dist - h.len); var vr = v.dot(nn); if (vr < 0) v.addScaledVector(nn, -vr); }
+        if (false) { }
+        else {
+          void 0;
+          h.rope.setAttribute('line', 'start: ' + wx + ' ' + wy + ' ' + wz + '; end: ' + h.anchor.x + ' ' + h.anchor.y + ' ' + h.anchor.z + '; color: #ffffff');
+        }
+      }
+    });
+    v.y -= 14 * dt;
+    if (contact && push.length() < 1 && push.length() > 0.002) { p.add(push); v.lerp(push.clone().divideScalar(dt), 0.6); }
+    else { if (contact) { v.x *= 0.92; v.z *= 0.92; } p.addScaledVector(v, dt); }
+    v.multiplyScalar(1 - 0.12 * dt);
+    if (v.length() > 32) v.setLength(32);
+    var f = floorAt(p.x, p.z, p.y);
+    if (p.y < f) { p.y = f; if (v.y < 0) v.y = 0; if (!contact) { v.x *= 0.9; v.z *= 0.9; } }
+    collide(p, v); if (p.y > 14) { p.y = 14; if (v.y > 0) v.y = 0; }
+    
+    this.multiplayer(dt, time);
+  },
+  multiplayer: function (dt, time) {
+    var T = this.T, p = this.rig.position, self = this, r = this.room;
+    var head = new T.Vector3(); this.cam.getWorldPosition(head);
+    var yaw = new T.Euler().setFromQuaternion(this.cam.getWorldQuaternion(new T.Quaternion()), 'YXZ').y;
+    var Y2 = new T.Vector3(0, 1, 0), ry2 = this.rig.rotation.y, L = this.hands[0].el.object3D.position.clone().applyAxisAngle(Y2, ry2), R = this.hands[1].el.object3D.position.clone().applyAxisAngle(Y2, ry2);
+    function rd(a) { return Math.round(a * 100) / 100; }
+    if (r) {
+      this.sendT += dt;
+      if (this.sendT > 0.1) {
+        this.sendT = 0;
+        r.presence({ h: [rd(head.x), rd(head.y), rd(head.z)], l: [rd(p.x + L.x), rd(p.y + L.y), rd(p.z + L.z)], r: [rd(p.x + R.x), rd(p.y + R.y), rd(p.z + R.z)], y: rd(yaw), it: this.it ? 1 : 0 }).catch(function () {});
+      }
+    }
+    var others = this.peerList.filter(function (q) { return !q.isMe && q.presence && q.presence.h; });
+    var alive = {};
+    others.forEach(function (q) {
+      alive[q.peer] = 1;
+      var g = self.ghosts[q.peer];
+      if (!g) {
+        g = self.ghosts[q.peer] = { h: self.chicken(), l: self.footEntity(), r: self.footEntity() };
+      }
+      var col = q.presence.it ? '#e53935' : hue(q.peer);
+      ['h', 'l', 'r'].forEach(function (k) {
+        var t = q.presence[k]; if (!t) return;
+        var o = g[k].object3D; o.position.lerp(new T.Vector3(t[0], t[1], t[2]), 0.4);
+        if (k === 'h') { g.h.body.setAttribute('color', col); g.h.head.setAttribute('color', col); if (q.presence.y !== undefined) o.rotation.y += (q.presence.y - o.rotation.y) * 0.4; } else o.rotation.y = g.h.object3D.rotation.y;
+      });
+    });
+    Object.keys(this.ghosts).forEach(function (k) {
+      if (!alive[k]) { ['h', 'l', 'r'].forEach(function (n) { var e = self.ghosts[k][n]; if (e.parentNode) e.parentNode.removeChild(e); }); delete self.ghosts[k]; }
+    });
+    if (r) {
+      this.tagT += dt; this.ruleT += dt;
+      if (this.it && this.tagT > 0.3) {
+        this.tagT = 0;
+        others.forEach(function (q) {
+          if (q.presence.it) return;
+          var a = q.presence.h, d = Math.hypot(a[0] - head.x, a[1] - head.y, a[2] - head.z);
+          if (d < 1.3) r.emit('tag', { t: q.peer }).catch(function () {});
+        });
+      }
+      if (this.ruleT > 2) {
+        this.ruleT = 0;
+        var all = this.peerList.filter(function (q) { return q.presence; });
+        if (all.length >= 2 && this.myPeer) {
+          var anyIt = all.some(function (q) { return q.isMe ? self.it : q.presence.it; });
+          var allIt = all.every(function (q) { return q.isMe ? self.it : q.presence.it; });
+          var lowest = all.map(function (q) { return q.peer; }).sort()[0] === this.myPeer;
+          if (!anyIt && lowest) this.it = true;
+          if (allIt && !lowest) this.it = false;
+        }
+      }
+    }
+    var n = others.length + 1;
+    var msg = !r ? 'Solo mode. Multiplayer needs a signed-in Claude viewer.' : n < 2 ? 'Waiting for friends... (1 player)' : (this.it ? 'YOU ARE IT! Touch other players.' : 'Run! Do not get touched by red players.') + '\nPlayers: ' + n;
+    if (time % 500 < 20 || this.lastMsg !== msg) { this.hud.setAttribute('value', msg); this.lastMsg = msg; }
+  },
+  useButton: function (obj) {
+    var ent = this.findBtn(obj); if (!ent) return; var o = { el: ent };
+    if (!o) return;
+    var act = o.el.getAttribute('data-act');
+    if (act === 'plus') this.turnLevel = Math.min(6, this.turnLevel + 1);
+    else if (act === 'minus') this.turnLevel = Math.max(1, this.turnLevel - 1);
+    else if (act === 'bplus') this.bright = Math.min(5, this.bright + 1);
+    else if (act === 'bminus') this.bright = Math.max(1, this.bright - 1);
+    try { localStorage.setItem('gt_bright', String(this.bright)); } catch (e) {}
+    this.applyBright(); this.flash(ent);
+    try { localStorage.setItem('gt_turn', String(this.turnLevel)); } catch (e) {}
+    this.showTurn();
+  },
+  findBtn: function (obj) {
+    var btns = this.el.querySelectorAll('.btn');
+    for (var i = 0; i < btns.length; i++) {
+      var f = false; btns[i].object3D.traverse(function (o) { if (o === obj) f = true; });
+      if (f) return btns[i];
+    }
+    return null;
+  },
+  flash: function (ent) {
+    var c0 = ent.getAttribute('material').color;
+    ent.setAttribute('material', 'color', '#ffffff');
+    setTimeout(function () { ent.setAttribute('material', 'color', c0); }, 150);
+    try {
+      var ac = this.ac || (this.ac = new (window.AudioContext || window.webkitAudioContext)());
+      var os = ac.createOscillator(), gn = ac.createGain();
+      os.frequency.value = 660; gn.gain.value = 0.05; os.connect(gn); gn.connect(ac.destination);
+      os.start(); os.stop(ac.currentTime + 0.08);
+    } catch (e) {}
+  },
+  applyBright: function () {
+    var sc = [0.2, 0.35, 0.55, 0.8, 1.05][this.bright - 1];
+    this.lights.forEach(function (l) { l.e.setAttribute('light', 'intensity', l.base * sc); });
+  },
+  showTurn: function () {
+    var t = document.getElementById('trm');
+    if (t) t.setAttribute('value', 'TURN SPEED  ' + this.turnLevel + ' / 6\nBRIGHTNESS  ' + this.bright + ' / 5');
+  },
+  tex: function (el, kind, b) {
+    var T = this.T;
+    el.addEventListener('loaded', function () {
+      var m = el.getObject3D('mesh'); if (!m) return;
+      var c = document.createElement('canvas'); c.width = c.height = 128; var x = c.getContext('2d');
+      if (kind === 'metal') {
+        x.fillStyle = '#9aa7ae'; x.fillRect(0, 0, 128, 128);
+        for (var i = 0; i < 128; i += 3) { x.fillStyle = 'rgba(255,255,255,' + (Math.random() * 0.12) + ')'; x.fillRect(0, i, 128, 1); }
+        x.strokeStyle = '#5f6b72'; x.lineWidth = 3; x.strokeRect(0, 0, 128, 128);
+      } else if (kind === 'wall') {
+        x.fillStyle = '#e8ecee'; x.fillRect(0, 0, 128, 128); x.strokeStyle = '#b8c1c6'; x.lineWidth = 2; x.strokeRect(1, 1, 126, 126);
+        x.fillStyle = '#d3dade'; x.fillRect(0, 100, 128, 28);
+      } else { x.fillStyle = '#e6eaec'; x.fillRect(0, 0, 128, 128); x.strokeStyle = '#c4ccd0'; x.strokeRect(0, 0, 128, 128); }
+      var t = new T.CanvasTexture(c); t.wrapS = t.wrapT = T.RepeatWrapping;
+      t.repeat.set(Math.max(1, Math.round(Math.max(b[3], b[5]) / 3)), Math.max(1, Math.round(b[4] / 3)));
+      m.material.map = t; m.material.needsUpdate = true;
+    });
+  },
+  props: function () {
+    var s = this.el, T = this.T;
+    function add(tag, a) { var e = document.createElement(tag); for (var k in a) e.setAttribute(k, a[k]); s.appendChild(e); return e; }
+    var g = document.getElementById('ground').getObject3D('mesh');
+    if (g) {
+      var c = document.createElement('canvas'); c.width = c.height = 128; var x = c.getContext('2d');
+      x.fillStyle = '#dde3e6'; x.fillRect(0, 0, 128, 128); x.strokeStyle = '#aab4ba'; x.lineWidth = 4; x.strokeRect(0, 0, 128, 128);
+      var t = new T.CanvasTexture(c); t.wrapS = t.wrapT = T.RepeatWrapping; t.repeat.set(31, 31);
+      g.material.map = t; g.material.roughness = 0.35; g.material.needsUpdate = true;
+    }
+    for (var i = -2; i <= 2; i++) {
+      var px = i * 10;
+      add('a-cylinder', { 'class': 'surf', position: px + ' 3 -28', radius: 1.2, height: 6, material: 'color: #80deea; opacity: 0.35; transparent: true; roughness: 0.1' });
+      add('a-cylinder', { position: px + ' 2.2 -28', radius: 1.0, height: 4.4, material: 'shader: flat; color: #69f0ae; opacity: 0.8; transparent: true' });
+      add('a-cylinder', { position: px + ' 6.1 -28', radius: 1.3, height: 0.3, material: 'color: #455a64; metalness: 0.8; roughness: 0.3' });
+      add('a-cylinder', { position: px + ' 0.15 -28', radius: 1.4, height: 0.3, material: 'color: #455a64; metalness: 0.8; roughness: 0.3' });
+    }
+    for (var j = -3; j <= 3; j++) add('a-box', { position: (j * 10) + ' 15.4 0', width: 0.6, height: 0.6, depth: 62, material: 'color: #90a4ae; metalness: 0.6; roughness: 0.4' });
+    [-1, 1].forEach(function (sd) {
+      [12, 13.5].forEach(function (y) { add('a-cylinder', { position: (sd * 29.7) + ' ' + y + ' 0', radius: 0.25, height: 60, rotation: '90 0 0', material: 'color: #b0bec5; metalness: 0.9; roughness: 0.25' }); });
+      [-15, 15].forEach(function (z) { add('a-plane', { position: (sd * 29.9) + ' 8 ' + z, rotation: '0 ' + (-sd * 90) + ' 0', width: 14, height: 5, material: 'color: #16222e; opacity: 0.7; transparent: true; metalness: 0.5; roughness: 0.1' }); });
+    });
+    [-15, 15].forEach(function (lx) { add('a-plane', { position: lx + ' 0.02 0', rotation: '-90 0 0', width: 0.3, height: 60, material: 'shader: flat; color: #fdd835' }); });
+  },
+  foot: function (parent) {
+    var root = document.createElement('a-entity'); root.setAttribute('scale', '1.4 1.4 1.4'); parent.appendChild(root);
+    function part(tag, a, p) { var e = document.createElement(tag); for (var k in a) e.setAttribute(k, a[k]); (p || root).appendChild(e); return e; }
+    part('a-sphere', { radius: 0.045, scale: '1 0.5 1.2', color: '#ffa000' });
+    part('a-cylinder', { radius: 0.022, height: 0.14, position: '0 0.06 0.05', rotation: '-25 0 0', color: '#ffb300' });
+    [[0, 0], [-1, 20], [1, -20]].forEach(function (t) {
+      var w = part('a-entity', { position: (t[0] * 0.02) + ' 0 -0.04', rotation: '0 ' + t[1] + ' 0' });
+      part('a-cylinder', { radius: 0.014, height: 0.13, rotation: '90 0 0', position: '0 0 -0.065', color: '#ffb300' }, w);
+      part('a-cone', { 'radius-bottom': 0.014, 'radius-top': 0, height: 0.04, rotation: '-90 0 0', position: '0 0 -0.14', color: '#ffffff' }, w);
+    });
+    part('a-cylinder', { radius: 0.012, height: 0.06, rotation: '90 0 0', position: '0 0 0.07', color: '#ffb300' });
+  },
+  footEntity: function () { var e = document.createElement('a-entity'); this.foot(e); this.el.appendChild(e); return e; },
+  chicken: function () {
+    var g = document.createElement('a-entity');
+    function part(tag, a) { var e = document.createElement(tag); for (var k in a) e.setAttribute(k, a[k]); g.appendChild(e); return e; }
+    g.body = part('a-sphere', { radius: 0.3, position: '0 -0.4 0.05', scale: '1 1.2 1.1', color: '#fffde7' });
+    g.head = part('a-sphere', { radius: 0.2, color: '#fffde7' });
+    part('a-cone', { 'radius-bottom': 0.07, 'radius-top': 0, height: 0.2, color: '#ff9800', position: '0 -0.03 -0.25', rotation: '-90 0 0' });
+    part('a-sphere', { radius: 0.05, color: '#e53935', position: '0 -0.14 -0.19' });
+    part('a-sphere', { radius: 0.06, color: '#e53935', position: '0 0.21 -0.04' });
+    part('a-sphere', { radius: 0.05, color: '#e53935', position: '0 0.24 0.04' });
+    part('a-sphere', { radius: 0.035, color: '#111111', position: '-0.09 0.05 -0.16' });
+    part('a-sphere', { radius: 0.035, color: '#111111', position: '0.09 0.05 -0.16' });
+    part('a-cone', { 'radius-bottom': 0.13, 'radius-top': 0, height: 0.35, color: '#ffcc80', position: '0 -0.2 0.4', rotation: '60 0 0' });
+    this.el.appendChild(g); return g;
+  },
+  mk: function (r) {
+    var e = document.createElement('a-sphere'); e.setAttribute('radius', r); e.setAttribute('color', '#ffffff');
+    this.el.appendChild(e); return e;
+  }
+});
+</script>
+</head>
+<body>
+<div id="info">Open this page in the Meta Quest browser and tap the VR button. Swing your hands against the ground and walls to push off. Hold a trigger to shoot a web and swing. Squeeze the grip to reel in. Let go to fly.<br><button id="vrbtn" style="pointer-events:auto;font-size:18px;padding:8px 16px;margin-top:6px">Enter VR</button> <span id="vrstat"></span></div>
+<a-scene game background="color: #0b1020" fog="type: linear; color: #4a545a; near: 20; far: 80">
+  <a-plane id="ground" rotation="-90 0 0" width="62" height="62" color="#e0e6ea"></a-plane>
+  <a-plane class="surf" position="0 16 0" rotation="90 0 0" width="62" height="62" color="#cfd8dc"></a-plane>
+  <a-plane position="-12 15.9 -12" rotation="90 0 0" width="8" height="4" material="shader: flat; color: #ffffff"></a-plane>
+  <a-plane position="12 15.9 -12" rotation="90 0 0" width="8" height="4" material="shader: flat; color: #ffffff"></a-plane>
+  <a-plane position="-12 15.9 12" rotation="90 0 0" width="8" height="4" material="shader: flat; color: #ffffff"></a-plane>
+  <a-plane position="12 15.9 12" rotation="90 0 0" width="8" height="4" material="shader: flat; color: #ffffff"></a-plane>
+  <a-light type="hemisphere" color="#ffffff" ground-color="#9aa7ae" intensity="0.9"></a-light>
+  <a-light type="point" position="-12 14 -12" intensity="0.5" distance="45"></a-light>
+  <a-light type="point" position="12 14 -12" intensity="0.5" distance="45"></a-light>
+  <a-light type="point" position="-12 14 12" intensity="0.5" distance="45"></a-light>
+  <a-light type="point" position="12 14 12" intensity="0.5" distance="45"></a-light>
+  <a-light type="ambient" color="#ffffff" intensity="0.5"></a-light>
+  <a-light type="directional" color="#ffffff" intensity="0.6" position="6 20 8"></a-light>
+  <a-light type="point" position="0 14 -26" intensity="0.7" distance="40"></a-light>
+  <a-light type="point" position="0 14 26" intensity="0.7" distance="40"></a-light>
+  <a-light type="point" position="-26 14 0" intensity="0.6" distance="40"></a-light>
+  <a-light type="point" position="26 14 0" intensity="0.6" distance="40"></a-light>
+  <a-plane position="0 15.9 -26" rotation="90 0 0" width="30" height="1.5" material="shader: flat; color: #ffffff"></a-plane>
+  <a-plane position="0 15.9 26" rotation="90 0 0" width="30" height="1.5" material="shader: flat; color: #ffffff"></a-plane>
+  <a-plane position="-8 2.52 14.29" rotation="0 180 0" width="3" height="0.9" material="shader: flat; color: #0d2b1a"></a-plane>
+  <a-text id="trm" value="TURN SPEED" align="center" color="#69f0ae" width="3.4" position="-8 2.52 14.27" rotation="0 180 0"></a-text>
+  <a-text value="LAB COMPUTER" align="center" color="#b2dfdb" width="3.5" position="-8 3.2 14.27" rotation="0 180 0"></a-text>
+  <a-box class="btn" data-act="minus" position="-9 1.35 14.3" width="0.7" height="0.4" depth="0.1" material="color: #ef5350"></a-box>
+  <a-text value="-" align="center" width="6" color="#ffffff" position="-9 1.35 14.22" rotation="0 180 0"></a-text>
+  <a-box class="btn" data-act="plus" position="-7 1.35 14.3" width="0.7" height="0.4" depth="0.1" material="color: #66bb6a"></a-box>
+  <a-text value="+" align="center" width="6" color="#ffffff" position="-7 1.35 14.22" rotation="0 180 0"></a-text>
+  <a-box class="btn" data-act="bminus" position="-9 1.8 14.3" width="0.7" height="0.4" depth="0.1" material="color: #ffa726"></a-box>
+  <a-text value="-" align="center" width="6" color="#ffffff" position="-9 1.8 14.22" rotation="0 180 0"></a-text>
+  <a-box class="btn" data-act="bplus" position="-7 1.8 14.3" width="0.7" height="0.4" depth="0.1" material="color: #ffee58"></a-box>
+  <a-text value="+" align="center" width="6" color="#ffffff" position="-7 1.8 14.22" rotation="0 180 0"></a-text>
+  <a-text value="TURN" align="center" width="2" color="#b2dfdb" position="-10.3 1.35 14.22" rotation="0 180 0"></a-text>
+  <a-text value="LIGHT" align="center" width="2" color="#b2dfdb" position="-10.3 1.8 14.22" rotation="0 180 0"></a-text>
+  <a-text value="RESEARCH LAB" position="0 9 -29.9" align="center" width="30" color="#37474f"></a-text>
+  <a-entity id="lhrope" line="start: 0 0 0; end: 0 0 0; color: #ffffff" visible="false"></a-entity>
+  <a-entity id="rhrope" line="start: 0 0 0; end: 0 0 0; color: #ffffff" visible="false"></a-entity>
+  <a-entity id="rig" position="0 0 8">
+    <a-camera position="0 1.6 0" wasd-controls="enabled: false">
+      <a-text id="hud" value="Loading..." align="center" width="1.2" position="0 -0.5 -1" color="#ffffff"></a-text>
+    </a-camera>
+    <a-entity id="lh" oculus-touch-controls="hand: left; model: false"></a-entity>
+    <a-entity id="rh" oculus-touch-controls="hand: right; model: false"></a-entity>
+  </a-entity>
+</a-scene>
+<script>
+(function () {
+  var st = document.getElementById('vrstat'), b = document.getElementById('vrbtn');
+  var framed = window.self !== window.top;
+  setTimeout(function () { if (!window.AFRAME) show('A-Frame did not load. ' + window.__errs.join('; ')); }, 1500);
+  function show(t) { st.textContent = t; }
+  if (!navigator.xr) { show('No WebXR here. Use the Meta Quest Browser.' + (framed ? ' (Page is embedded.)' : '')); }
+  else navigator.xr.isSessionSupported('immersive-vr').then(function (ok) {
+    show(ok ? 'VR is supported.' : 'VR not available here.' + (framed ? ' The page is embedded, which may block VR.' : ''));
+  }).catch(function () { show('Could not check VR.'); });
+  b.addEventListener('click', function () {
+    var sc = document.querySelector('a-scene');
+    Promise.resolve().then(function () { return sc.enterVR(); }).catch(function (e) { show('Could not start VR: ' + (e && e.message ? e.message : e) + ' | A-Frame: ' + (window.AFRAME ? 'loaded' : 'MISSING') + ' | ' + window.__errs.join('; ')); });
+  });
+})();
+</script>
+</body>
+</html>
